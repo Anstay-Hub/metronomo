@@ -1,0 +1,109 @@
+# Metrónomo: cadena de relevos que lanza «Captación EJS3» una vez por hora, a la hora en punto, sin depender del cron
+# de GitHub. PREPARADO, NO ACTIVO: va tal cual en .github/workflows/metronomo.yml de un repositorio PÚBLICO aparte
+# (ver README.md). En un repositorio público los minutos de Actions no se cobran y el «wait timer» de un environment
+# es gratis y no ocupa máquina mientras espera.
+#
+# Cada eslabón: espera 50 min en el environment «espera» → lo primero, lanza el eslabón siguiente → duerme hasta el
+# minuto 00 si faltan 12 min o menos (si falta más, es una cadena recién rearmada: no espera) → lanza la pasada del
+# robot en el repositorio privado con origen «metronomo». El eslabón siguiente queda en cola (concurrency) hasta que
+# este termina en el minuto 00; entonces empieza su espera de 50 min, y así cada hora.
+# Un cron cada 2 h rearma la cadena si no queda ningún eslabón vivo.
+#
+# Secretos del repositorio público (Settings → Secrets and variables → Actions):
+#   ROBOT_DISPATCH_TOKEN  token fine-grained con «Actions: Read and write» solo sobre el repositorio del robot
+#   ROBOT_REPO            «propietario/ejs3-captacion» (secreto para que no salga en los registros públicos)
+name: Metrónomo
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 */2 * * *"   # vigilancia: rearma la cadena si se rompió
+
+permissions:
+  actions: write    # para relanzarse con GITHUB_TOKEN (workflow_dispatch sí crea ejecuciones nuevas)
+  contents: read
+
+jobs:
+  vigilar:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: ¿Hay un eslabón vivo? Si no, rearmar la cadena
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          vivos=0
+          for st in waiting queued in_progress pending requested; do
+            n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/metronomo.yml/runs?event=workflow_dispatch&status=$st&per_page=5" --jq '.total_count')
+            vivos=$((vivos + n))
+          done
+          if [ "$vivos" -gt 0 ]; then echo "Cadena viva ($vivos eslabón/es): nada que hacer."; exit 0; fi
+          echo "::warning::No había ningún eslabón vivo: se rearma la cadena."
+          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/metronomo.yml/dispatches" -f ref="$GITHUB_REF_NAME"
+
+  eslabon:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    # El wait timer (50 min) va en este environment: la espera ocurre antes de que el job tome máquina.
+    environment: espera
+    # Una sola cadena: nunca dos eslabones a la vez; el siguiente espera en cola a que este termine (no lo cancela).
+    concurrency:
+      group: metronomo-eslabon
+      cancel-in-progress: false
+    steps:
+      - name: Lo primero, lanzar el eslabón siguiente (salvo que ya haya otro esperando)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          # Si por un rearme o un lanzamiento a mano ya hay otro eslabón esperando, esta cadena se funde con aquella
+          # (no se relanza): así nunca hay dos cadenas.
+          otros=0
+          for st in waiting queued pending requested; do
+            n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/metronomo.yml/runs?event=workflow_dispatch&status=$st&per_page=20" \
+                  --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID)] | length")
+            otros=$((otros + n))
+          done
+          if [ "$otros" -gt 0 ]; then
+            echo "Ya hay $otros eslabón/es esperando: no se relanza (se funde con esa cadena)."
+          else
+            ok=0
+            for i in 1 2 3 4; do
+              if gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/metronomo.yml/dispatches" -f ref="$GITHUB_REF_NAME"; then
+                ok=1; break
+              fi
+              sleep $((i * 5))
+            done
+            [ "$ok" = 1 ] || echo "::error::No se pudo relanzar la cadena: la vigilancia (cada 2 h) la rearmará."
+          fi
+
+      - name: Esperar al minuto 00 (solo si faltan 12 min o menos)
+        run: |
+          set -eu
+          ahora=$(date -u +%s)
+          falta=$(( (3600 - ahora % 3600) % 3600 ))
+          if [ "$falta" -le 720 ]; then
+            echo "Faltan $falta s para la hora en punto: se espera."
+            sleep "$falta"
+          else
+            echo "Faltan $((falta / 60)) min para la hora en punto: cadena recién (re)armada, se lanza ya."
+          fi
+
+      - name: Lanzar «Captación EJS3» en el repositorio del robot
+        env:
+          GH_TOKEN: ${{ secrets.ROBOT_DISPATCH_TOKEN }}
+          ROBOT_REPO: ${{ secrets.ROBOT_REPO }}
+        run: |
+          set -eu
+          if [ -z "$GH_TOKEN" ] || [ -z "$ROBOT_REPO" ]; then echo "::error::Faltan los secretos ROBOT_DISPATCH_TOKEN/ROBOT_REPO."; exit 1; fi
+          for i in 1 2 3; do
+            if gh api -X POST "repos/$ROBOT_REPO/actions/workflows/captacion.yml/dispatches" \
+                 -f ref=main -f 'inputs[origen]=metronomo' >/dev/null; then
+              echo "Pasada del robot lanzada a las $(date -u +%H:%M:%S) UTC."; exit 0
+            fi
+            sleep $((i * 10))
+          done
+          echo "::error::No se pudo lanzar el robot (¿token caducado o sin permiso Actions: write?)."; exit 1
